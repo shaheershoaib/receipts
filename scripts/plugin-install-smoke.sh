@@ -60,13 +60,17 @@ $out"
 expect "plugin validate" "Validation passed" "$out"
 ok "plugin validate: passed"
 
-# 4. list --json: exactly one plugin, enabled, with the MCP server registered. Yields the
-#    install path so the handshake below runs against the INSTALLED copy, not the checkout.
+# 4. list --json: exactly one plugin from this marketplace, enabled, with the MCP server
+#    registered. Claude Code also lists plugins it ships (@builtin) and ones the host session
+#    injects (@inline); those are not the install under test. Yields the install path so the
+#    handshake below runs against the INSTALLED copy, not the checkout.
 list_json="$(claude plugin list --json 2>/dev/null)" || fail "plugin list --json exited non-zero"
 INSTALL_PATH="$(printf '%s' "$list_json" | node -e '
-  const list = JSON.parse(require("fs").readFileSync(0, "utf8"));
-  const die = (m) => { console.error("FAIL: plugin list --json - " + m + "\n" + JSON.stringify(list, null, 2)); process.exit(1); };
-  if (!Array.isArray(list) || list.length !== 1) die("expected exactly one installed plugin, got " + (Array.isArray(list) ? list.length : typeof list));
+  const all = JSON.parse(require("fs").readFileSync(0, "utf8"));
+  const die = (m) => { console.error("FAIL: plugin list --json - " + m + "\n" + JSON.stringify(all, null, 2)); process.exit(1); };
+  if (!Array.isArray(all)) die("expected an array, got " + typeof all);
+  const list = all.filter((p) => String(p.id).endsWith("@receipts"));
+  if (list.length !== 1) die("expected exactly one plugin from the receipts marketplace, got " + list.length);
   const p = list[0];
   if (p.id !== "receipts@receipts") die("id is " + JSON.stringify(p.id));
   if (p.enabled !== true) die("enabled is " + JSON.stringify(p.enabled));
@@ -74,7 +78,7 @@ INSTALL_PATH="$(printf '%s' "$list_json" | node -e '
   if (!p.installPath) die("installPath is missing");
   process.stdout.write(p.installPath);
 ')" || exit 1
-ok "plugin list --json: one entry, id receipts@receipts, enabled, mcpServers.trajectory-kb registered"
+ok "plugin list --json: one receipts entry, id receipts@receipts, enabled, mcpServers.trajectory-kb registered"
 ok "installPath: $INSTALL_PATH"
 
 # 5. details: the component inventory names every skill, hook event and MCP server the plugin
