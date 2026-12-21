@@ -44,11 +44,12 @@ import { loadReceiptsConfig } from "./lib/receipts-config.mjs";
 // CONTAINS the string as data does not match - allowing an env prefix and gh's global flags
 // between `gh` and the subcommand: every real `gh issue close` in one machine's transcripts
 // was `gh -R owner/repo issue close`, which anchored `gh\s+issue` never saw (#74).
+const GH_FLAGS = "(?:\\s+(?:-R|--repo|--hostname)\\s+\\S+|\\s+-R\\S+|\\s+--[\\w-]+(?:=\\S+)?)*";
 const GH_CMD = (sub) => new RegExp(
-  `(?:^|[;&|]|\\n)\\s*(?:[A-Za-z_]\\w*=(?:"[^"]*"|'[^']*'|\\S+)\\s+)*gh(?:\\s+(?:-R|--repo|--hostname)\\s+\\S+|\\s+--[\\w-]+(?:=\\S+)?)*\\s+${sub}\\b`);
+  `(?:^|[;&|]|\\n)\\s*(?:[A-Za-z_]\\w*=(?:"[^"]*"|'[^']*'|\\S+)\\s+)*gh(${GH_FLAGS})\\s+${sub}\\b`);
 const GH_MERGE = GH_CMD("pr\\s+merge");
-const GH_ISSUE_CLOSE = GH_CMD("issue\\s+close");
-const GH_ISSUE_REOPEN = GH_CMD("issue\\s+reopen");
+const GH_ISSUE_CLOSE = GH_CMD("issue(" + GH_FLAGS + ")\\s+close");
+const GH_ISSUE_REOPEN = GH_CMD("issue(" + GH_FLAGS + ")\\s+reopen");
 
 // Tracker-agnostic close-out NAME shapes, in either word order: update_issue / close_issue and
 // the noun-first issue_write / issue_update of the current GitHub MCP. `write` counts only
@@ -267,13 +268,39 @@ function strictEntry(entry, seq, classify, pending, markers) {
   }
 }
 
-function trackerIdentity(inp) {
-  const command = String(inp.command || "");
-  const ghId = command.match(/\bissue\s+(?:close|reopen)\s+#?(\d+)\b/)?.[1];
-  const repo = inp.owner && inp.repo ? inp.owner + "/" + inp.repo :
-    command.match(/(?:^|\s)(?:-R|--repo)[=\s]+([\w.-]+\/[\w.-]+)\b/)?.[1];
+// Read literal arguments before and after the subcommand. A quoted comment
+// mentioning --repo or an issue number must remain a single argument.
+function githubIssue(command) {
+  const match = GH_ISSUE_CLOSE.exec(command) || GH_ISSUE_REOPEN.exec(command);
+  const args = match[1] + match[2] + command.slice(match.index + match[0].length);
+  const words = args.match(/[;&|\n]|(?:[^\s'";&|]|'[^']*'|"(?:\\.|[^"\\])*")+/g) || [];
+  let issue, repo;
+  for (let i = 0; i < words.length; i++) {
+    if (/^[;&|\n]$/.test(words[i])) break;
+    const word = words[i].replace(/['"]/g, "");
+    if (/^(?:-c|-r|--comment|--reason|--hostname)$/.test(word)) { i++; continue; }
+    if (/^(?:--comment|--reason|--hostname)=/.test(word)) continue;
+    let ownerRepo;
+    if (word === "--repo" || word === "-R") ownerRepo = words[++i]?.replace(/['"]/g, "");
+    else if (/^(?:--repo=|-R)/.test(word)) ownerRepo = word.replace(/^(?:--repo=|-R=?)/, "");
+    else {
+      const target = word.match(/^(?:https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/issues\/|#?)([1-9]\d*)\/?(?:[?#].*)?$/i);
+      if (!target || issue) return {};
+      issue = target[2];
+      if (!target[1]) continue;
+      ownerRepo = target[1];
+    }
+    if (!/^[\w.-]+\/[\w.-]+$/.test(ownerRepo) || (repo && repo !== ownerRepo.toLowerCase())) return {};
+    repo = ownerRepo.toLowerCase();
+  }
+  return { issue, repo };
+}
+
+function trackerIdentity(name, inp) {
+  if (name === "Bash") return githubIssue(inp.command);
+  const repo = inp.owner && inp.repo ? inp.owner + "/" + inp.repo : undefined;
   let id = String(inp.page_id ?? inp.issue_id ?? inp.issue_key ?? inp.issueIdOrKey ??
-    inp.issue_number ?? inp.id ?? ghId ?? "").trim().toLowerCase();
+    inp.issue_number ?? inp.id ?? "").trim().toLowerCase();
   if (id.startsWith("https://")) id = id.split(/[?#]/)[0].replace(/\/$/, "").match(/[a-f0-9]{32}$/)?.[0] || "";
   if (/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id)) id = id.replace(/-/g, "");
   return { issue: id, repo: repo?.toLowerCase() };
@@ -290,6 +317,8 @@ function strictVerification(seq, markers, cfg) {
   for (const [i, action] of seq.entries()) {
     if (action.merge) merge = i;
     if (!action.closeout && !action.movement) continue;
+    if (action.name === "Bash" && !action.issue)
+      return "Cannot identify the GitHub issue. Use a literal issue URL or issue number with --repo OWNER/REPO.";
     const key = JSON.stringify([action.repo, action.issue]);
     if (action.closeout) closes.set(key, { i, merge, issue: action.issue, repo: action.repo });
     else if (action.movement && action.issue) {
@@ -305,8 +334,11 @@ function strictVerification(seq, markers, cfg) {
     let standalone;
     for (const { i, release, receipt: r } of markers) {
       if (i > close.i) break;
+      const at = Date.parse(r.generated_at);
+      if (!release && (i <= floor || !Number.isFinite(at) || at > Date.now())) continue;
       if (!release && !scopeFields.some(key => key in r)) {
-        if (i > Math.max(floor, close.merge)) standalone = r;
+        const previous = Date.parse(standalone?.generated_at);
+        if (i > close.merge && (!standalone || at > previous || (at === previous && r.met === false))) standalone = r;
         continue;
       }
       if (!issue || r.issue !== issue || (repo && repo !== r.repo)) continue;
@@ -317,8 +349,6 @@ function strictVerification(seq, markers, cfg) {
         continue;
       }
       const binding = required.get(key);
-      const at = Date.parse(r.generated_at);
-      if (i <= floor || !Number.isFinite(at) || at > Date.now()) continue;
       if (binding ? !(at >= binding.since && r.artifact?.id === binding.sha) : i <= close.merge) continue;
       const passed = r.met === true && r.artifact?.kind === "deploy-sha" && nonempty(r.artifact.id) &&
         scopeFields.every(k => nonempty(r[k])) && /^[1-9]\d*$/.test(r.pr) &&
@@ -331,7 +361,7 @@ function strictVerification(seq, markers, cfg) {
       return "Missing machine-validated release evidence for " + issue + ". Run receipts observe with the same " +
         "--repo --pr --issue --environment and deployed SHA for each case. A later met:false cancels a pass.";
     }
-    if (standalone?.met === true && validProbe(standalone) && Date.parse(standalone.generated_at) <= Date.now() &&
+    if (standalone?.met === true && validProbe(standalone) &&
         ["deploy-sha", "pkg-version"].includes(standalone.artifact?.kind) && nonempty(standalone.artifact.id)) continue;
     const why = standalone?.met === false ? "The latest probe recorded met:false." : "No matching build-bound receipt.";
     return why + " This project requires machine-validated deployed-build evidence (agent.evidence: \"live-receipt\"). " +
@@ -608,7 +638,7 @@ function makeClassifier(cfg, m) {
     const movement = (status != null && TRACKER_WRITE.test(name)) ||
       (name === "Bash" && GH_ISSUE_REOPEN.test(String(inp.command || "")));
     return {
-      ...(closeout || movement ? trackerIdentity(inp) : {}), movement,
+      ...(closeout || movement ? trackerIdentity(name, inp) : {}), movement,
       name,
       merge: isMerge(name, inp),
       binding: isDeployBinding(name, inp, m),

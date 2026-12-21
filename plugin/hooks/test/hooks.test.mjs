@@ -348,6 +348,50 @@ test("GitHub issue numbers are local to their repository, including reopen event
   blocks([...close("shop"), ...bash("gh issue reopen 8 --repo example/blog")], strict);
 });
 
+test("strict GitHub closes keep quoted repository options distinct from comment text", () => {
+  const bash = command => completed("Bash", { command });
+  const proof = observe({ ...scope, issue: "8" });
+  blocks([...proof, ...bash("gh issue close 8 --repo 'example/blog'")], strict);
+  blocks([...proof, ...bash('gh -R "example/blog" issue close 8')], strict);
+  blocks([...proof, ...bash('gh issue close 8 --repo "$repo"')], strict);
+  silent([...proof, ...bash("gh issue close -c 'see --repo example/blog' --repo='Example/Shop' 8")], strict);
+  silent([...observe(), ...bash("gh issue close 8")], strict);
+});
+
+test("strict GitHub closes by URL or flag-first argument require the registered scope", () => {
+  const ticket = { ...scope, issue: "8" };
+  const bash = command => completed("Bash", { command });
+  for (const command of ["gh issue close https://github.com/example/shop/issues/8",
+    "gh issue close --repo example/shop 8", 'gh issue close -R "example/shop" --reason completed 8']) {
+    blocks([...release(ticket), ...observe(), ...bash(command)], strict);
+    silent([...release(ticket), ...observe(ticket), ...bash(command)], strict);
+  }
+  blocks([...release(ticket), ...observe(), ...bash('gh issue close 8 --repo "$repo"')], strict);
+  blocks([...observe(ticket), ...bash("gh issue close https://github.com/example/blog/issues/8 -R example/shop")], strict);
+});
+
+test("strict GitHub reopens share their repository and issue with MCP closes", () => {
+  const close = () => completed("mcp__github__issue_write", {
+    method: "update", owner: "example", repo: "shop", issue_number: 8, state: "closed",
+  });
+  const proof = observe({ ...scope, issue: "8" });
+  for (const command of ["gh issue reopen -R 'example/shop' 8", "gh issue reopen https://github.com/example/shop/issues/8"])
+    blocks([...proof, ...close(), ...completed("Bash", { command }), ...close()], strict);
+  silent([...proof, ...close(), ...completed("Bash", { command: "gh issue reopen 8 -R 'example/blog'" }), ...close()], strict);
+});
+
+test("strict standalone evidence uses observation time, with failures winning ties", () => {
+  const at = stamp(-10);
+  const failed = observe({ generated_at: at, met: false });
+  const tied = observe({ generated_at: at });
+  const newer = observe({ generated_at: stamp(-5), artifact: { kind: "pkg-version", id: "1.0.1" } });
+  blocks([...failed, ...observe({ generated_at: stamp(-20) }), ...move()], strict);
+  blocks([...failed, ...tied, ...move()], strict);
+  blocks([...tied, ...failed, ...move()], strict);
+  silent([...failed, ...newer, ...move()], strict);
+  silent([...newer, ...failed, ...move()], strict);
+});
+
 test("a malformed standalone artifact or a failed producer cannot supply strict evidence", () => {
   for (const wrong of [{ probe: null }, { artifact: { kind: "unknown", id: "invalid" } }, { generated_at: "invalid" }])
     blocks([...observe(wrong), ...move()], strict);
