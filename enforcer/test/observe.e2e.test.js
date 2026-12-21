@@ -157,6 +157,62 @@ test("observe --out writes the full receipt JSON and still prints the marker", (
   assert.equal(fromFile.schema, "receipts/live-receipt@1");
 });
 
+// Previously the CLI silently ignored the scope and could print success even if --out failed.
+const scoped = ["observe", "--repo", "Example/Shop", "--pr", "42", "--issue", "SHOP-7",
+  "--environment", "Staging", "--sha", "4e3c1a9", "--expect", "/^paid$/", "--cmd", "echo paid"];
+
+test("observe records normalized scope and preserves the original evidence on retry", () => {
+  const out = tmpFile();
+  const r = run([...scoped, "--out", out]);
+  assert.equal(r.code, 0, r.stderr);
+  const rec = marker(r.stdout);
+  assert.deepEqual([rec.repo, rec.pr, rec.issue, rec.environment, rec.artifact.id, rec.met],
+    ["example/shop", "42", "shop-7", "staging", "4e3c1a9", true]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(out, "utf8")), rec);
+  if (process.platform !== "win32") assert.equal(fs.statSync(out).mode & 0o777, 0o600);
+  const retry = run([...scoped, "--out", out]);
+  assert.equal(retry.code, 2);
+  assert.equal(retry.stdout, "");
+  assert.deepEqual(JSON.parse(fs.readFileSync(out, "utf8")), rec);
+});
+
+test("observe rejects incomplete, ambiguous or empty scoped inputs before creating output", () => {
+  const out = tmpFile();
+  const args = [...scoped, "--out", out];
+  for (const key of ["--repo", "--pr", "--issue", "--environment", "--sha", "--expect", "--out"]) {
+    const missing = args.slice();
+    missing.splice(args.indexOf(key), 2);
+    const result = run(missing);
+    assert.equal(result.code, 2, key);
+    assert.equal(result.stdout, "");
+  }
+  for (const bad of [[...args, "--repo", "other/app"], [...args, "--sha", "fffffff"],
+    args.map(x => x === "42" ? "0" : x), args.map(x => x === "SHOP-7" ? " " : x),
+    args.map(x => x === "/^paid$/" ? "//" : x), args.map(x => x === "4e3c1a9" ? "--out" : x)]) {
+    assert.equal(run(bad).code, 2);
+  }
+  assert.equal(fs.existsSync(out), false);
+});
+
+test("scoped evidence requires a value even when the expression matches empty output", () => {
+  const r = run(["observe", "--repo", "example/shop", "--pr", "42",
+    "--issue", "abcdef01-2345-6789-ABCD-ef0123456789", "--environment", "staging",
+    "--sha-cmd", "echo 4e3c1a9", "--expect", "/.*/", "--cmd", "echo", "--out", tmpFile()]);
+  assert.equal(r.code, 1);
+  assert.equal(marker(r.stdout).met, false);
+  assert.equal(marker(r.stdout).issue, "abcdef0123456789abcdef0123456789");
+});
+
+test("an output error cannot report success, and unscoped --out still replaces a file", () => {
+  const out = tmpFile();
+  const r = run(["observe", "--cmd", "echo paid", "--out", path.dirname(out)]);
+  assert.equal(r.code, 2);
+  assert.equal(r.stdout, "");
+  fs.writeFileSync(out, "previous");
+  assert.equal(run(["observe", "--cmd", "echo paid", "--out", out]).code, 0);
+  assert.equal(JSON.parse(fs.readFileSync(out, "utf8")).observed.trim(), "paid");
+});
+
 // -------------------------------------------------------------------- --url probes
 //
 // A localhost http server stands in for a deployed URL. IMPORTANT: after the CLI child (which

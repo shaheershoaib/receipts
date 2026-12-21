@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+- `receipts observe` can tie a probe to one repository, PR, issue and environment.
+  Scoped probes save each result to a new file. Existing commands work without scope.
+- In strict mode the Stop hook pairs receipts with their commands and checks each
+  registered deployment against the latest matching probe. Release registration is optional.
+
 ## 0.9.5 - 2026-10-23
 
 ### Fixed

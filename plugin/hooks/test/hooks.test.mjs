@@ -264,6 +264,26 @@ test("a live receipt BEFORE the shipping merge is out of window (block)", () => 
   assert.equal(d.decision, "block");
 });
 
+// Strict evidence must come from the command that ran it, even when a transcript
+// includes earlier command output inside a file read.
+const strict = { projectConfig: { version: 1, agent: { evidence: "live-receipt" } } };
+let callNumber = 0;
+function completed(name, input, content = "ok", is_error = false) {
+  const id = "call_" + (++callNumber);
+  return [
+    { type: "assistant", message: { role: "assistant", content: [{ ...tu(name, input), id }] } },
+    { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content, is_error }] } },
+  ];
+}
+const stamp = seconds => new Date(Date.now() + seconds * 1000).toISOString();
+const scope = { repo: "example/shop", pr: "42", issue: "shop-7", environment: "staging" };
+const release = (over = {}) => completed("Bash", { command: "./deploy stage release" },
+  "RELEASE-SCOPE: " + JSON.stringify({ stage: "release", ...scope, sha: "4e3c1a9", at: stamp(-60), ...over }));
+const observe = (over = {}) => completed("Bash", { command: "receipts observe --cmd ./probe --sha 4e3c1a9 --expect paid" },
+  [{ type: "text", text: "LIVE-RECEIPT: " + JSON.stringify(liveReceipt({ generated_at: stamp(-20), ...over })) }], over.met === false);
+const move = (id = "SHOP-7", state = "Done", ...result) =>
+  completed("mcp__linear__update_issue", { id, state }, ...result);
+
 test("STRICT mode (agent.evidence: live-receipt): heuristic navigate+screenshot no longer satisfies", () => {
   const d = blocks(
     [MERGE, NAV, SHOT, tu("mcp__linear__update_issue", { state: "Done" })],
@@ -275,17 +295,104 @@ test("STRICT mode (agent.evidence: live-receipt): heuristic navigate+screenshot 
 
 test("STRICT mode: a valid live receipt satisfies the gate (silent)", () => {
   silent(
-    [MERGE, liveResult(), tu("mcp__linear__update_issue", { state: "Done" })],
+    [MERGE, ...observe(), ...move()],
     { projectConfig: { version: 1, agent: { evidence: "live-receipt" } } },
   );
 });
 
 test("STRICT mode: a met:false live receipt blocks with the failed-probe message", () => {
   const d = blocks(
-    [MERGE, liveResult({ met: false }), tu("mcp__linear__update_issue", { state: "Done" })],
+    [MERGE, ...observe({ met: false }), ...move()],
     { projectConfig: { version: 1, agent: { evidence: "live-receipt" } } },
   );
   assert.match(d.reason, /met:false|NOT gone/i);
+});
+
+test("strict mode rejects archived text, unmatched results and evidence outside the merge window", () => {
+  const [use, result] = observe();
+  const saved = result.message.content[0].content;
+  for (const cmd of ["cat old.json", "echo receipts observe", "receipts observe --cmd ./probe && cat old.json"]) {
+    blocks([...completed("Bash", { command: cmd }, saved), ...move()], strict);
+  }
+  blocks([...completed("Read", {}, saved), ...move()], strict);
+  blocks([...completed("Read", {}, [use, result]), ...move()], strict);
+  blocks([use, ...move(), result], strict);
+  blocks([use, observe()[1], ...move()], strict);
+  blocks([...observe(), MERGE, ...move()], strict);
+  blocks([...observe(), ...observe({ met: false }), ...move()], strict);
+  blocks([...observe({ artifact: { kind: "deploy-sha", id: "" } }), ...move()], strict);
+  silent([...observe(), ...move(), MERGE], strict);
+});
+
+test("strict mode binds standalone scoped probes to the actual issue and checks all close-outs", () => {
+  silent([...observe(scope), ...move()], strict);
+  blocks([...observe(scope), ...move("shop-8")], strict);
+  blocks([...move("shop-8"), ...observe(scope), ...move()], strict);
+  blocks([...observe(scope), ...move("shop-7", "Done"), ...move("shop-7", "Open"), ...move()], strict);
+  blocks([...observe(scope), ...completed("Bash", { command: "gh issue close 8" })], strict);
+  silent([...observe({ ...scope, issue: "8" }), ...completed("Bash", { command: "gh issue close 8" })], strict);
+});
+
+test("GitHub issue numbers are local to their repository, including reopen events", () => {
+  const close = repo => completed("mcp__github__issue_write", {
+    method: "update", owner: "example", repo, issue_number: 8, state: "closed",
+  });
+  const bash = command => completed("Bash", { command });
+  const proof = observe({ ...scope, issue: "8" });
+  silent([...proof, ...close("shop")], strict);
+  blocks([...proof, ...close("blog")], strict);
+  blocks([...proof, ...close("blog"), ...close("shop")], strict);
+  blocks([...proof, ...bash("gh -R example/blog issue close 8")], strict);
+  silent([...proof, ...bash("gh issue close 8 --repo example/shop")], strict);
+  blocks([...proof, ...close("shop"), ...bash("gh issue reopen 8 --repo example/shop"), ...close("shop")], strict);
+  blocks([...close("shop"), ...bash("gh issue reopen 8 --repo example/blog")], strict);
+});
+
+test("a malformed standalone artifact or a failed producer cannot supply strict evidence", () => {
+  for (const wrong of [{ probe: null }, { artifact: { kind: "unknown", id: "invalid" } }, { generated_at: "invalid" }])
+    blocks([...observe(wrong), ...move()], strict);
+  const [use, result] = observe();
+  result.message.content[0].is_error = true;
+  blocks([use, result, ...move()], strict);
+  silent([...observe({ expect: null, observed: "", artifact: { kind: "pkg-version", id: "1.0.0" } }), ...move()], strict);
+});
+
+test("every registered case needs fresh, matching proof before its issue closes", () => {
+  const prod = { ...scope, pr: "45", environment: "production" };
+  const staging = [...release(), ...observe(scope)];
+  silent([...staging, ...move()], strict);
+  blocks([...release(), ...observe(), ...move()], strict);
+  blocks([...staging, ...release(prod), ...move()], strict);
+  silent([...staging, ...release(prod), ...observe(prod), ...move()], strict);
+  blocks([...staging, ...release({ sha: "fffffff" }), ...move()], strict);
+  for (const wrong of [{ repo: "other/shop" }, { pr: "43" }, { issue: "shop-8" },
+    { environment: "production" }, { artifact: { kind: "deploy-sha", id: "fffffff" } },
+    { generated_at: stamp(-80) }, { generated_at: stamp(120) }, { probe: null }, { expect: null }, { observed: " " }]) {
+    blocks([...release(), ...observe({ ...scope, ...wrong }), ...move()], strict);
+  }
+});
+
+test("strict mode uses the latest observation time and invalidates proof on a successful reopen", () => {
+  const proof = [...release(), ...observe(scope)];
+  const failure = observe({ ...scope, generated_at: stamp(-10), met: false });
+  blocks([...proof, ...failure, ...observe(scope), ...move()], strict);
+  silent([...proof, ...failure, ...observe({ ...scope, generated_at: stamp(-5) }), ...move()], strict);
+  const reopen = [...proof, ...move(), ...move("shop-7", "In Progress")];
+  blocks([...reopen, ...move()], strict);
+  blocks([...reopen, ...observe(scope), ...move()], strict);
+  silent([...reopen, ...proof, ...move()], strict);
+  silent([...proof, ...move("shop-8", "In Progress"), ...move()], strict);
+  silent([...proof, ...move("shop-7", "Open", "failed", true), ...move()], strict);
+});
+
+test("tracker failures do not count as closes, and old notes cannot override a successful close", () => {
+  const page = { page_id: "abcdef01-2345-6789-abcd-ef0123456789", properties: { Status: "Fixed", Notes: "Previously unverified" } };
+  const update = (...result) => completed("mcp__notion__notion-update-page", page, ...result);
+  blocks(update(), strict);
+  silent(update("failed", true), strict);
+  silent(update([{ type: "text", text: '{"success":false}' }]), strict);
+  silent([...observe({ ...scope, issue: "abcdef0123456789abcdef0123456789" }), ...update()], strict);
+  silent(move(), { projectConfig: { ...strict.projectConfig, build: { sha_source: "none" } } });
 });
 
 test("default mode is unchanged: heuristic navigate+screenshot still satisfies with no live receipt", () => {
