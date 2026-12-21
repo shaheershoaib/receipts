@@ -61,10 +61,18 @@ framework:
 4. Falsify it: name a way the symptom could still be present while the test stays green. If
    you can, retarget the assertion onto the thing the reporter perceives.
 
-On the deployed build, make the evidence machine-checkable rather than a screenshot:
-`receipts observe --cmd '<read the reporter's value on the live build>' --expect '/<value>/' --sha-cmd '<print the live sha>'`
-(or `--url <https>`) emits a `LIVE-RECEIPT` line the Stop hook accepts as by-value evidence bound
-to the build; `met:false` records that the symptom is NOT gone.
+On the deployed build, run `receipts observe` as a separate command. For example,
+after confirming the live revision, check the value the reporter sees.
+
+```sh
+receipts observe --url https://staging.example.org/orders/7/status --expect '/^paid$/' --sha 4e3c1a9
+```
+
+For multiple tickets or deployments, add `--repo example/shop --pr 42 --issue SHOP-7 --environment staging --out shop-7-staging-01.json`
+if your CLI supports scope. Use a fresh file for each probe and confirm the four fields
+appear in the `LIVE-RECEIPT` result. If a release integration registers required
+deployments, check every registered revision for that ticket. A later `met:false`
+cancels a pass. Collect fresh evidence after a reopen. See `references/LIVE-RECEIPT.md`.
 
 The work type shifts what the receipt asserts, never whether there is one: a feature's test is
 red until the behavior exists; a migration's fixture includes legacy rows; a refactor inverts to

@@ -44,10 +44,12 @@ import { loadReceiptsConfig } from "./lib/receipts-config.mjs";
 // CONTAINS the string as data does not match - allowing an env prefix and gh's global flags
 // between `gh` and the subcommand: every real `gh issue close` in one machine's transcripts
 // was `gh -R owner/repo issue close`, which anchored `gh\s+issue` never saw (#74).
+const GH_FLAGS = "(?:\\s+(?:-R|--repo|--hostname)\\s+\\S+|\\s+-R\\S+|\\s+--[\\w-]+(?:=\\S+)?)*";
 const GH_CMD = (sub) => new RegExp(
-  `(?:^|[;&|]|\\n)\\s*(?:[A-Za-z_]\\w*=(?:"[^"]*"|'[^']*'|\\S+)\\s+)*gh(?:\\s+(?:-R|--repo|--hostname)\\s+\\S+|\\s+--[\\w-]+(?:=\\S+)?)*\\s+${sub}\\b`);
+  `(?:^|[;&|]|\\n)\\s*(?:[A-Za-z_]\\w*=(?:"[^"]*"|'[^']*'|\\S+)\\s+)*gh(${GH_FLAGS})\\s+${sub}\\b`);
 const GH_MERGE = GH_CMD("pr\\s+merge");
-const GH_ISSUE_CLOSE = GH_CMD("issue\\s+close");
+const GH_ISSUE_CLOSE = GH_CMD("issue(" + GH_FLAGS + ")\\s+close");
+const GH_ISSUE_REOPEN = GH_CMD("issue(" + GH_FLAGS + ")\\s+reopen");
 
 // Tracker-agnostic close-out NAME shapes, in either word order: update_issue / close_issue and
 // the noun-first issue_write / issue_update of the current GitHub MCP. `write` counts only
@@ -199,6 +201,175 @@ function liveReceiptsInEntry(entry) {
 // symptom is NOT gone (a failed observation), never a satisfying one.
 const liveReceiptSatisfies = (r) => !!(r && r.met === true && r.artifact && r.artifact.kind && r.artifact.kind !== "none");
 
+// Match one command, never a quoted example, file read or command chain. A release
+// integration is optional. Standalone installations only need the observe command.
+function markerProducer(name, input) {
+  if (name !== "Bash") return;
+  const cmd = String(input.command || "").trim().replace(/\\\r?\n/g, " ");
+  if (/[;&|<>\n`]|\$\(/.test(cmd.replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, ""))) return;
+  if (/^(?:(?:\S+\/)?receipts|npx receipts-cli|node (?:\S+\/)?receipts\.js)\s+observe(?:\s|$)/.test(cmd))
+    return "LIVE-RECEIPT";
+  if (/^(?:python3(?:\.\d+)?\s+)?(?:\S+\/\S+|runlog\.py|deploy)\s+(?:--session\s+\S+\s+)?stage\s+(?:release|pr-landed)(?:\s|$)/.test(cmd))
+    return "RELEASE-SCOPE";
+}
+
+// Some trackers report a failed update as JSON inside a successful MCP result.
+function connectorError(value, depth = 0) {
+  if (depth > 10) return true;
+  if (typeof value === "string") {
+    if (/^\s*(?:error:|tool execution failed|mcp error\b)/i.test(value)) return true;
+    if (!/^\s*[\[{]/.test(value)) return false;
+    try { return connectorError(JSON.parse(value), depth + 1); } catch { return false; }
+  }
+  if (Array.isArray(value)) return value.some(v => connectorError(v, depth + 1));
+  if (!value || typeof value !== "object") return false;
+  if (value.error || value.isError || value.is_error || value.success === false || value.ok === false ||
+      value.type === "error" || value.object === "error" || Number(value.status) >= 400 ||
+      /^(failed|failure|error)$/i.test(value.status)) return true;
+  return ["structuredContent", "content", "output", "result", "response", "text", "data"].some(
+    key => key in value && connectorError(value[key], depth + 1));
+}
+
+// Restrict strict mode to top-level calls and their own results. Retain only the
+// classification while a result is pending, never a tool's full input or output.
+function strictEntry(entry, seq, classify, pending, markers) {
+  const parts = entry?.message?.content ?? [entry];
+  if (!Array.isArray(parts)) return;
+  for (const part of parts) {
+    if (part?.type === "tool_use" && (!entry.message || entry.message.role === "assistant")) {
+      const input = part.input || {};
+      const action = classify(part.name, input);
+      seq.push(action);
+      const producer = markerProducer(part.name, input);
+      if (part.id && (producer || action.closeout || action.movement)) pending.set(part.id, { action, producer });
+      continue;
+    }
+    if (part?.type !== "tool_result" || !pending.has(part.tool_use_id) ||
+        (entry.message && entry.message.role !== "user")) continue;
+    const { action, producer } = pending.get(part.tool_use_id);
+    pending.delete(part.tool_use_id);
+    if (!producer) {
+      if (connectorError(part)) action.closeout = action.movement = action.loopExit = false;
+      continue;
+    }
+    const texts = Array.isArray(part.content)
+      ? part.content.filter(c => c?.type === "text").map(c => c.text) : [part.content];
+    for (const line of texts.join("\n").split("\n")) {
+      const match = /^(RELEASE-SCOPE|LIVE-RECEIPT):\s*(\{.+\})$/.exec(line.trim());
+      if (!match || match[1] !== producer) continue;
+      let data;
+      try { data = JSON.parse(match[2]); } catch { continue; }
+      const release = producer === "RELEASE-SCOPE";
+      if (release ? !["release", "pr-landed"].includes(data.stage) : data.schema !== "receipts/live-receipt@1") continue;
+      // The CLI exits 1 for met:false. That failure must invalidate a previous pass.
+      if ((part.is_error || part.isError) && (release || data.met !== false)) continue;
+      markers.push({ i: seq.length, release, receipt: data });
+    }
+  }
+}
+
+// Read literal arguments before and after the subcommand. A quoted comment
+// mentioning --repo or an issue number must remain a single argument.
+function githubIssue(command) {
+  const match = GH_ISSUE_CLOSE.exec(command) || GH_ISSUE_REOPEN.exec(command);
+  const args = match[1] + match[2] + command.slice(match.index + match[0].length);
+  const words = args.match(/[;&|\n]|(?:[^\s'";&|]|'[^']*'|"(?:\\.|[^"\\])*")+/g) || [];
+  let issue, repo;
+  for (let i = 0; i < words.length; i++) {
+    if (/^[;&|\n]$/.test(words[i])) break;
+    const word = words[i].replace(/['"]/g, "");
+    if (/^(?:-c|-r|--comment|--reason|--hostname)$/.test(word)) { i++; continue; }
+    if (/^(?:--comment|--reason|--hostname)=/.test(word)) continue;
+    let ownerRepo;
+    if (word === "--repo" || word === "-R") ownerRepo = words[++i]?.replace(/['"]/g, "");
+    else if (/^(?:--repo=|-R)/.test(word)) ownerRepo = word.replace(/^(?:--repo=|-R=?)/, "");
+    else {
+      const target = word.match(/^(?:https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/issues\/|#?)([1-9]\d*)\/?(?:[?#].*)?$/i);
+      if (!target || issue) return {};
+      issue = target[2];
+      if (!target[1]) continue;
+      ownerRepo = target[1];
+    }
+    if (!/^[\w.-]+\/[\w.-]+$/.test(ownerRepo) || (repo && repo !== ownerRepo.toLowerCase())) return {};
+    repo = ownerRepo.toLowerCase();
+  }
+  return { issue, repo };
+}
+
+function trackerIdentity(name, inp) {
+  if (name === "Bash") return githubIssue(inp.command);
+  const repo = inp.owner && inp.repo ? inp.owner + "/" + inp.repo : undefined;
+  let id = String(inp.page_id ?? inp.issue_id ?? inp.issue_key ?? inp.issueIdOrKey ??
+    inp.issue_number ?? inp.id ?? "").trim().toLowerCase();
+  if (id.startsWith("https://")) id = id.split(/[?#]/)[0].replace(/\/$/, "").match(/[a-f0-9]{32}$/)?.[0] || "";
+  if (/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id)) id = id.replace(/-/g, "");
+  return { issue: id, repo: repo?.toLowerCase() };
+}
+
+const nonempty = value => typeof value === "string" && !!value.trim();
+const scopeFields = ["repo", "pr", "issue", "environment"];
+const caseKey = r => JSON.stringify([r.repo, r.pr, r.environment]);
+const validProbe = r => ["cmd", "url"].includes(r.probe?.kind) && nonempty(r.probe.spec);
+
+function strictVerification(seq, markers, cfg) {
+  const reopened = new Map(), closes = new Map();
+  let merge = -1;
+  for (const [i, action] of seq.entries()) {
+    if (action.merge) merge = i;
+    if (!action.closeout && !action.movement) continue;
+    if (action.name === "Bash" && !action.issue)
+      return "Cannot identify the GitHub issue. Use a literal issue URL or issue number with --repo OWNER/REPO.";
+    const key = JSON.stringify([action.repo, action.issue]);
+    if (action.closeout) closes.set(key, { i, merge, issue: action.issue, repo: action.repo });
+    else if (action.movement && action.issue) {
+      reopened.set(key, i);
+      closes.delete(key);
+    }
+  }
+
+  for (const [ticket, close] of closes) {
+    const { issue, repo } = close;
+    const floor = reopened.get(ticket) ?? -1;
+    const required = new Map(), latest = new Map();
+    let standalone;
+    for (const { i, release, receipt: r } of markers) {
+      if (i > close.i) break;
+      const at = Date.parse(r.generated_at);
+      if (!release && (i <= floor || !Number.isFinite(at) || at > Date.now())) continue;
+      if (!release && !scopeFields.some(key => key in r)) {
+        const previous = Date.parse(standalone?.generated_at);
+        if (i > close.merge && (!standalone || at > previous || (at === previous && r.met === false))) standalone = r;
+        continue;
+      }
+      if (!issue || r.issue !== issue || (repo && repo !== r.repo)) continue;
+      const key = caseKey(r);
+      if (release) {
+        required.set(key, { sha: r.sha, since: i > floor ? Date.parse(r.at) : NaN });
+        latest.delete(key);
+        continue;
+      }
+      const binding = required.get(key);
+      if (binding ? !(at >= binding.since && r.artifact?.id === binding.sha) : i <= close.merge) continue;
+      const passed = r.met === true && r.artifact?.kind === "deploy-sha" && nonempty(r.artifact.id) &&
+        scopeFields.every(k => nonempty(r[k])) && /^[1-9]\d*$/.test(r.pr) &&
+        validProbe(r) && nonempty(r.expect) && nonempty(r.observed);
+      const previous = latest.get(key);
+      if (!previous || at > previous.at || (at === previous.at && !passed)) latest.set(key, { at, passed });
+    }
+    if (required.size || latest.size) {
+      if ([...required.keys()].every(k => latest.get(k)?.passed) && [...latest.values()].every(v => v.passed)) continue;
+      return "Missing machine-validated release evidence for " + issue + ". Run receipts observe with the same " +
+        "--repo --pr --issue --environment and deployed SHA for each case. A later met:false cancels a pass.";
+    }
+    if (standalone?.met === true && validProbe(standalone) &&
+        ["deploy-sha", "pkg-version"].includes(standalone.artifact?.kind) && nonempty(standalone.artifact.id)) continue;
+    const why = standalone?.met === false ? "The latest probe recorded met:false." : "No matching build-bound receipt.";
+    return why + " This project requires machine-validated deployed-build evidence (agent.evidence: \"live-receipt\"). " +
+      "Run this command before closing the ticket:\n  " + OBSERVE_HOWTO + driveClause(cfg);
+  }
+  return null;
+}
+
 // ------------------------------------------------------- verification-gate pieces
 
 function makeMatchers(cfg) {
@@ -328,7 +499,7 @@ function verificationGate(seq, cfg, liveIdxs) {
   }
   // Opt-in strictness: only a valid live receipt satisfies the gate (the prose/pattern
   // heuristics no longer count). Default (key absent) = current behavior.
-  const strict = ((cfg.agent || {}).evidence || "").toLowerCase() === "live-receipt";
+  if (cfg.agent?.evidence?.toLowerCase() === "live-receipt") return strictVerification(seq, liveIdxs, cfg);
 
   let lastCloseout = -1;
   let lastCloseoutDowngraded = false;
@@ -356,28 +527,6 @@ function verificationGate(seq, cfg, liveIdxs) {
   const hasSatisfyingLive = winLive.some(liveReceiptSatisfies);
   const hasFailedLive = winLive.some((r) => r && r.met === false);
   if (hasSatisfyingLive) return null; // machine-validated, bound to the build -> allowed
-
-  // STRICT: nothing but a valid live receipt clears the gate.
-  if (strict) {
-    const why = hasFailedLive
-      ? "the live receipt(s) this session recorded met:false - the probe did NOT meet its " +
-        "expectation, so the reporter's symptom is NOT gone on the deployed build."
-      : (winLive.length
-        ? "the live receipt(s) this session recorded are not build-bound (artifact.kind " +
-          "\"none\") - an unbound observation cannot prove it ran against the build that " +
-          "carries your commit (G3)."
-        : "this session recorded NO live receipt after the merge.");
-    return (
-      "A ticket was moved to a fixed status, but " + why + " This project requires " +
-      "machine-validated deployed-build evidence (agent.evidence: \"live-receipt\"). Produce it " +
-      "with ONE command, then stop:\n  " + OBSERVE_HOWTO + "\n" +
-      "It runs the probe against the LIVE build, captures the output, checks it MEETS the " +
-      "expectation (met:true), and binds it to the build sha - and prints a LIVE-RECEIPT line " +
-      "this gate reads. If you genuinely cannot observe it, re-open the close-out with an " +
-      "'unverified-reasoned: <why unobservable>' tag instead of claiming fixed." +
-      driveClause(cfg)
-    );
-  }
 
   // DEFAULT (backward compatible): the heuristics still satisfy the gate.
   const hasBinding = bindingIdxs.some(inWindow);
@@ -485,7 +634,11 @@ function makeClassifier(cfg, m) {
   };
   return (name, inp) => {
     const closeout = isFixedCloseout(name, inp, m);
+    const status = inp.properties?.Status ?? inp.properties?.["Bug Status"] ?? inp.status ?? inp.state;
+    const movement = (status != null && TRACKER_WRITE.test(name)) ||
+      (name === "Bash" && GH_ISSUE_REOPEN.test(String(inp.command || "")));
     return {
+      ...(closeout || movement ? trackerIdentity(name, inp) : {}), movement,
       name,
       merge: isMerge(name, inp),
       binding: isDeployBinding(name, inp, m),
@@ -614,6 +767,8 @@ async function main() {
   const classify = makeClassifier(cfg, m);
   const seq = [];
   const liveIdxs = [];
+  const pending = new Map();
+  const strict = cfg.agent?.evidence?.toLowerCase() === "live-receipt";
   let userTurns = 0;
   try {
     const rl = readline.createInterface({ input: fs.createReadStream(tp, { encoding: "utf8" }), crlfDelay: Infinity });
@@ -622,9 +777,13 @@ async function main() {
       if (!t) continue;
       let entry;
       try { entry = JSON.parse(t); } catch { continue; /* skip a corrupt line */ }
-      try { walkToolUses(entry, seq, classify); } catch { /* fail safe */ }
-      try { for (const r of liveReceiptsInEntry(entry)) liveIdxs.push({ i: seq.length, receipt: r }); }
-      catch { /* fail safe */ }
+      if (strict) {
+        try { strictEntry(entry, seq, classify, pending, liveIdxs); } catch { /* ignore malformed events */ }
+      } else {
+        try { walkToolUses(entry, seq, classify); } catch { /* fail safe */ }
+        try { for (const r of liveReceiptsInEntry(entry)) liveIdxs.push({ i: seq.length, receipt: r }); }
+        catch { /* fail safe */ }
+      }
       try { if (isUserTurn(entry)) userTurns++; } catch { /* fail safe */ }
     }
   } catch { return; } // unreadable transcript -> fail safe (no block)
@@ -662,7 +821,7 @@ async function main() {
   if (signature) {
     let damp = false;
     try { damp = shouldDamp(tp, signature, userTurns); } catch { damp = false; }
-    if (damp) return; // seen it twice + a fresh user turn -> silent stand-down for this signature
+    if (damp && !(strict && halves.has("verification"))) return;
   }
 
   process.stdout.write(JSON.stringify({ decision: "block", reason: reasons.join("\n\n--- also ---\n\n") }) + "\n");

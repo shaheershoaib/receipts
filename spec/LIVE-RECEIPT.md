@@ -125,8 +125,32 @@ receipts observe \
 | `--sha '<id>'` | Take the artifact id verbatim (`kind: "deploy-sha"`). Mutually exclusive with `--sha-cmd`. |
 | `--out '<file>'` | Also write the full receipt JSON to this file (the marker still prints to stdout). |
 
-**Exit code.** `0` when `met`, non-zero when not met - so a script can branch on the outcome.
-The marker is **always** printed either way (a failed observation is evidence too).
+**Exit code.** A completed probe prints a marker and exits `0` for `met: true` or `1` for
+`met: false`. Invalid inputs, an unresolved requested revision or a failed output write
+exit `2` without a marker.
+
+## Optional release scope
+
+When one session covers multiple issues or deployments, give each observation its own
+scope. For example, after confirming the staging revision, run one command per probe.
+
+```sh
+receipts observe --repo example/shop --pr 42 --issue SHOP-7 --environment staging --sha 4e3c1a9 --url https://staging.example.org/orders/7/status --expect '/^paid$/' --out shop-7-staging-01.json
+```
+
+Supply all four scope flags together, once each. They add four top-level strings to
+`receipts/live-receipt@1`. The CLI trims and lowercases each value, removes hyphens
+from UUID issue IDs and requires a positive decimal PR number. The deployed SHA stays
+in `artifact.id`. Use `--sha-cmd` to read it directly, or `--sha` for a confirmed revision.
+
+Scoped observations require a nonempty `--expect` and a fresh `--out` file. The CLI
+creates the file with mode `0600` and refuses to overwrite it. A blank observation
+fails even when the regex matches. Keep credentials and personal data out of commands
+and probe output because they appear in both the transcript and the file.
+
+Standalone users can omit all four flags and keep using the original command. Before
+using scope, check that the CLI help lists the flags and the emitted JSON contains the
+fields. An older CLI may ignore unknown flags.
 
 **Trust posture.** `--cmd` and `--sha-cmd` are checked with the SAME exit-masking guard the
 enforcer applies to test/receipt commands (`masksExit`): a command that can hide its own exit
@@ -143,8 +167,7 @@ The deployed-build backstop (`plugin/hooks/stop-gates.mjs`) already blocks an UN
 **deploy-binding** (you are pointed at the deployed build) AND an **observation** (you read the
 rendered value). The live receipt slots into that gate:
 
-- The hook scans the close-out window (the same merge-floor windowing) for `LIVE-RECEIPT: {…}`
-  marker lines anywhere in the transcript entries.
+- The hook looks for `LIVE-RECEIPT` markers between the merge and the close-out.
 - A live receipt with **`met: true` AND `artifact.kind != "none"`** satisfies BOTH the binding
   and the observation at once - it *is* the by-value read bound to the build. The close-out is
   allowed.
@@ -153,10 +176,28 @@ rendered value). The live receipt slots into that gate:
 - **Backward compatible.** The existing heuristics (navigate + screenshot, a DOM read, a
   staging query) still satisfy the gate by default; the live receipt is an *additional* way to
   clear it.
-- **Opt-in strictness.** Set `agent.evidence: "live-receipt"` in `receipts.config.json` and
-  ONLY a valid live receipt (met:true + a real artifact) satisfies the gate - the heuristics no
-  longer count. The block message then tells the agent the exact one command to run. Default
-  (key absent) preserves the current behavior.
+- **Opt-in strictness.** Set `agent.evidence: "live-receipt"` in `receipts.config.json`.
+  Run `receipts observe` as a separate command. The hook pairs the command with its
+  result by tool call ID. Reading a saved file or quoting a marker cannot prove a fix.
+  A failed tracker update does not count as a close-out. Standalone probes still work.
+
+### Registering required deployments in strict mode
+
+By itself, a scoped probe identifies the ticket and deployment it checked. To require
+coverage of a specific set of deployments, an optional release integration can report
+each required case before the probe. Its `stage release` command should print a single
+line like this after confirming the deployed revision.
+
+```
+RELEASE-SCOPE: {"stage":"release","repo":"example/shop","pr":"42","issue":"shop-7","environment":"staging","sha":"4e3c1a9","at":"2026-07-01T15:00:00Z"}
+```
+
+The hook pairs this result with the release command in the same session. For each
+registered repository, PR, issue and environment, the latest registration sets the
+required SHA. Before closing that issue, run a matching probe after each registration.
+The latest matching `generated_at` wins. A later failure cancels a pass. Reopening an
+issue invalidates its earlier evidence. Register the current deployments again and
+repeat the probes. The hook cannot infer a required deployment that was never registered.
 
 ## Why it matters
 

@@ -79,6 +79,8 @@ Usage:
                                  [--expect '/<regex>/']   assert stdout/body (else exit-0/2xx only)
                                  [--sha-cmd '<command>' | --sha <id>]   bind to the build (G3)
                                  [--out <file>]   also write the full receipt JSON there
+                                 [--repo <name> --pr <number> --issue <id> --environment <name>]
+                                   scoped probes require --expect, --sha or --sha-cmd and a new --out file
   receipts report <paths...>   Aggregate receipt artifacts (files or dirs of *.json) into
                                team-level signals: verdicts, real-receipt rate, honesty-
                                ladder usage, weak/flaky rejections, gate findings [--json]
@@ -837,6 +839,29 @@ async function observe(rest) {
   const shaCmd = flagVal(rest, "--sha-cmd");
   const shaLit = flagVal(rest, "--sha");
   const outFile = flagVal(rest, "--out");
+  const expectSrc = expectSource(expectRaw);
+  const scope = {};
+  const fields = ["repo", "pr", "issue", "environment"];
+  if (rest.some(arg => /^--(?:repo|pr|issue|environment)(?:=|$)/.test(arg))) {
+    // A missing value must never consume the next option as an issue ID or revision.
+    const seen = new Set();
+    for (let i = 0; i < rest.length; i += 2) {
+      const key = rest[i], value = rest[i + 1]?.trim();
+      if (!key.startsWith("--") || key.includes("=") || seen.has(key) || !value || value.startsWith("--")) {
+        console.error("receipts observe: scoped probes require each flag once with a separate value");
+        process.exit(2);
+      }
+      seen.add(key);
+      if (fields.includes(key.slice(2))) scope[key.slice(2)] = value.toLowerCase();
+    }
+    if (!fields.every(key => scope[key]) || !/^[1-9][0-9]*$/.test(scope.pr) ||
+        !expectSrc?.trim() || !outFile || !(shaCmd || shaLit)) {
+      console.error("receipts observe: scoped probes require --repo --pr <number> --issue --environment, --expect, --out and --sha or --sha-cmd");
+      process.exit(2);
+    }
+    if (/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(scope.issue))
+      scope.issue = scope.issue.replace(/-/g, "");
+  }
 
   if ((cmd && url) || (!cmd && !url)) {
     console.error("usage: receipts observe (--cmd '<command>' | --url '<https url>') [--expect '/re/'] [--sha-cmd '<cmd>' | --sha <id>] [--out <file>]");
@@ -854,7 +879,6 @@ async function observe(rest) {
     process.exit(2);
   }
   // Compile --expect up front so a bad regex fails clearly (never mis-reads as not-met).
-  const expectSrc = expectSource(expectRaw);
   let re = null;
   if (expectSrc != null) {
     try { re = new RegExp(expectSrc, "m"); }
@@ -908,21 +932,26 @@ async function observe(rest) {
 
   const receipt = {
     schema: "receipts/live-receipt@1",
+    ...scope,
     probe,
     expect: expectSrc,
     observed,
-    met: !!met,
+    met: !!met && (!scope.issue || !!observed.trim()),
     artifact,
     generated_at: new Date().toISOString(),
   };
 
   if (outFile) {
-    try { fs.writeFileSync(outFile, JSON.stringify(receipt, null, 2) + "\n"); }
-    catch (e) { console.error(`receipts observe: could not write --out ${outFile} - ${e && e.message ? e.message : e}`); }
+    try {
+      fs.writeFileSync(outFile, JSON.stringify(receipt, null, 2) + "\n", { flag: scope.issue ? "wx" : "w", mode: 0o600 });
+    } catch (e) {
+      console.error(`receipts observe: could not write --out ${outFile} - ${e.message}`);
+      process.exit(2);
+    }
   }
   // The ONE marker line - the hand-off to the Stop hook. Compact single-line JSON.
   process.stdout.write("LIVE-RECEIPT: " + JSON.stringify(receipt) + "\n");
-  process.exit(met ? 0 : 1);
+  process.exitCode = receipt.met ? 0 : 1;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
